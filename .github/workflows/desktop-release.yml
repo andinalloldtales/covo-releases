@@ -25,14 +25,19 @@ on:
         default: "main"
 
 env:
-  # Publish token for this public repo (contents:write). Signing keys are
-  # the same ones that used to live on the private covo repo.
-  COVO_RELEASES_TOKEN: ${{ secrets.COVO_RELEASES_TOKEN }}
   DESKTOP_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+# This workflow lives ON covo-releases. The default GITHUB_TOKEN can create
+# releases here. Do not use COVO_RELEASES_TOKEN (that PAT lived on private
+# covo). Empty token is what caused "Parameter token or opts.auth is required".
+permissions:
+  contents: write
 
 jobs:
   build-and-publish:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,7 +76,7 @@ jobs:
 
       # Reads the tag (desktop-v1.2.3 -> 1.2.3) and confirms it
       # matches tauri.conf.json before doing a full platform build for
-      # nothing — the updater manifest version comes from tauri.conf.json,
+      # nothing. The updater manifest version comes from tauri.conf.json,
       # not the git tag, so a mismatch here silently ships the wrong
       # version string to users mid-update-check.
       - name: Verify tag matches tauri.conf.json version
@@ -87,7 +92,7 @@ jobs:
 
       - uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.COVO_RELEASES_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
@@ -105,10 +110,12 @@ jobs:
   publish-release:
     needs: build-and-publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Publish versioned release and refresh updater feed
         env:
-          GH_TOKEN: ${{ secrets.COVO_RELEASES_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ env.DESKTOP_TAG }}"
           REPO="andinalloldtales/covo-releases"
