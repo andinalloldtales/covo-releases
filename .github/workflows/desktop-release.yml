@@ -1,0 +1,124 @@
+name: Desktop release
+
+# Lives on public andinalloldtales/covo-releases so the Windows build uses
+# free Actions minutes. Source is the private covo repo (checked out below).
+# Android also publishes here, so we do NOT use GitHub's /releases/latest
+# (that URL is the newest APK). The desktop app reads a rolling tag instead:
+#   https://github.com/andinalloldtales/covo-releases/releases/download/covo-desktop/latest.json
+#
+# Trigger: Actions → Desktop release → tag desktop-vX.Y.Z (must match
+# tauri.conf.json on the covo ref you build), or push that tag on this repo.
+
+on:
+  push:
+    tags:
+      - "desktop-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (must match tauri.conf.json, e.g. desktop-v0.1.5)"
+        required: true
+        default: "desktop-v0.1.5"
+      ref:
+        description: "Branch, tag, or SHA of andinalloldtales/covo to build"
+        required: false
+        default: "main"
+
+env:
+  # Publish token for this public repo (contents:write). Signing keys are
+  # the same ones that used to live on the private covo repo.
+  COVO_RELEASES_TOKEN: ${{ secrets.COVO_RELEASES_TOKEN }}
+  DESKTOP_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: andinalloldtales/covo
+          token: ${{ secrets.CODE_REPO_TOKEN }}
+          ref: ${{ github.event.inputs.ref || 'main' }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./desktop/src-tauri -> target"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            desktop/package-lock.json
+
+      - name: Install client deps
+        run: npm ci
+        working-directory: client
+
+      - name: Install desktop deps
+        run: npm ci
+        working-directory: desktop
+
+      - name: Generate Tauri bundle icons
+        run: npm run icons
+        working-directory: desktop
+
+      # Reads the tag (desktop-v1.2.3 -> 1.2.3) and confirms it
+      # matches tauri.conf.json before doing a full platform build for
+      # nothing — the updater manifest version comes from tauri.conf.json,
+      # not the git tag, so a mismatch here silently ships the wrong
+      # version string to users mid-update-check.
+      - name: Verify tag matches tauri.conf.json version
+        shell: bash
+        run: |
+          RAW="${DESKTOP_TAG}"
+          TAG="${RAW#desktop-v}"
+          CONF=$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")
+          if [ "$TAG" != "$CONF" ]; then
+            echo "::error::tag $RAW does not match tauri.conf.json version $CONF"
+            exit 1
+          fi
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.COVO_RELEASES_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop
+          owner: andinalloldtales
+          repo: covo-releases
+          tagName: ${{ env.DESKTOP_TAG }}
+          releaseCommitish: main
+          releaseName: "Covo Desktop ${{ env.DESKTOP_TAG }}"
+          releaseBody: "See the covo repo's CHANGELOG or commit history for details."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+
+  publish-release:
+    needs: build-and-publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish versioned release and refresh updater feed
+        env:
+          GH_TOKEN: ${{ secrets.COVO_RELEASES_TOKEN }}
+        run: |
+          TAG="${{ env.DESKTOP_TAG }}"
+          REPO="andinalloldtales/covo-releases"
+          gh release edit "$TAG" --repo "$REPO" --draft=false
+          rm -f latest.json
+          gh release download "$TAG" --repo "$REPO" --pattern latest.json
+          if ! gh release view covo-desktop --repo "$REPO" >/dev/null 2>&1; then
+            gh release create covo-desktop --repo "$REPO" \
+              --title "Covo Desktop updater feed" \
+              --notes "Rolling latest.json for the desktop auto-updater. Installers live on desktop-v* releases." \
+              --latest=false
+          fi
+          gh release upload covo-desktop latest.json --repo "$REPO" --clobber
