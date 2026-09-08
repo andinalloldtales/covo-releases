@@ -18,7 +18,7 @@ on:
       tag:
         description: "Release tag (must match tauri.conf.json, e.g. desktop-v0.1.5)"
         required: true
-        default: "desktop-v0.1.5"
+        default: "desktop-v1.0.3"
       ref:
         description: "Branch, tag, or SHA of andinalloldtales/covo to build"
         required: false
@@ -51,7 +51,9 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./desktop/src-tauri -> target"
+          workspaces: |
+            "./desktop/src-tauri -> target"
+            "./desktop-installer/src-tauri -> target"
 
       - name: Install Node
         uses: actions/setup-node@v4
@@ -61,6 +63,7 @@ jobs:
           cache-dependency-path: |
             client/package-lock.json
             desktop/package-lock.json
+            desktop-installer/package.json
 
       - name: Install client deps
         run: npm ci
@@ -107,6 +110,28 @@ jobs:
           prerelease: false
           includeUpdaterJson: true
 
+      - name: Build branded Covo Setup
+        run: npm install && npm run build
+        working-directory: desktop-installer
+
+      - name: Upload Covo Setup to this desktop tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for f in \
+            desktop-installer/src-tauri/target/release/CovoSetup.exe \
+            desktop-installer/src-tauri/target/release/covo-installer.exe
+          do
+            if [ -f "$f" ]; then
+              gh release upload "${DESKTOP_TAG}" "$f#CovoSetup.exe" \
+                --repo andinalloldtales/covo-releases --clobber
+              exit 0
+            fi
+          done
+          echo "::error::CovoSetup.exe was not built"
+          exit 1
+
   publish-release:
     needs: build-and-publish
     runs-on: ubuntu-latest
@@ -129,3 +154,12 @@ jobs:
               --latest=false
           fi
           gh release upload covo-desktop latest.json --repo "$REPO" --clobber
+          rm -f CovoSetup.exe
+          gh release download "$TAG" --repo "$REPO" --pattern CovoSetup.exe
+          if ! gh release view covo-setup --repo "$REPO" >/dev/null 2>&1; then
+            gh release create covo-setup --repo "$REPO" \
+              --title "Covo Setup" \
+              --notes "Rolling branded Windows Setup. Versioned desktop builds live on desktop-v* tags." \
+              --latest=false
+          fi
+          gh release upload covo-setup CovoSetup.exe --repo "$REPO" --clobber
