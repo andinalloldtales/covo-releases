@@ -1,0 +1,168 @@
+name: Android release
+
+# Lives on public andinalloldtales/covo-releases so the release build uses
+# free Actions minutes. Source is the private covo repo (checked out below).
+# The phone updater reads a vX.Y.Z release that has an .apk. That release
+# must stay GitHub Latest: builds 1.3.5 and older still call /releases/latest,
+# and a desktop tag there parses as a tiny version so they never prompt.
+#
+# Trigger: Actions → Android release → ref main.
+# Tag and version come from android/app/build.gradle (versionName / versionCode).
+# Do not dispatch this from the private covo repo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or SHA of andinalloldtales/covo to build"
+        required: false
+        default: "main"
+      notes:
+        description: "Shown in the update modal. Leave blank for a one-line note."
+        required: false
+        default: ""
+      optional:
+        description: "Let people dismiss the update. Off blocks the app until they install."
+        type: boolean
+        required: false
+        default: false
+
+# This workflow lives ON covo-releases. GITHUB_TOKEN can publish the APK here.
+# CODE_REPO_TOKEN only checks out private covo. Signing material is secrets
+# on this public repo, never in the covo checkout.
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: andinalloldtales/covo
+          token: ${{ secrets.CODE_REPO_TOKEN }}
+          ref: ${{ inputs.ref || 'main' }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: android-client/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK packages
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          set -o pipefail
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;26.1.10909125"
+
+      - name: Install JS deps
+        working-directory: android-client
+        run: npm ci
+
+      - name: Write release keystore and Firebase config
+        working-directory: android-client
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          python3 - <<'PY'
+          import base64, os, sys
+          from pathlib import Path
+          missing = [name for name in (
+              "KEYSTORE_B64", "STORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD", "GOOGLE_SERVICES_JSON",
+          ) if not os.environ.get(name, "").strip()]
+          if missing:
+              print("::error::Missing covo-releases secrets: " + ", ".join(missing), file=sys.stderr)
+              sys.exit(1)
+          app = Path("android/app")
+          app.mkdir(parents=True, exist_ok=True)
+          (app / "google-services.json").write_text(os.environ["GOOGLE_SERVICES_JSON"])
+          (app / "covo-release.keystore").write_bytes(base64.b64decode(os.environ["KEYSTORE_B64"]))
+          Path("android/keystore.properties").write_text(
+              "RELEASE_STORE_FILE=covo-release.keystore\n"
+              f"RELEASE_STORE_PASSWORD={os.environ['STORE_PASSWORD']}\n"
+              f"RELEASE_KEY_ALIAS={os.environ['KEY_ALIAS']}\n"
+              f"RELEASE_KEY_PASSWORD={os.environ['KEY_PASSWORD']}\n"
+          )
+          PY
+
+      - name: Read version from build.gradle
+        id: ver
+        working-directory: android-client
+        run: |
+          NAME=$(sed -n 's/.*versionName *"\([^"]*\)".*/\1/p' android/app/build.gradle | head -1)
+          CODE=$(sed -n 's/.*versionCode *\([0-9][0-9]*\).*/\1/p' android/app/build.gradle | head -1)
+          if ! printf '%s' "$NAME" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::versionName '$NAME' is not x.y.z"
+            exit 1
+          fi
+          if [ -z "$CODE" ]; then
+            echo "::error::versionCode missing"
+            exit 1
+          fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Android $NAME ($CODE)"
+
+      - name: Build release APK
+        working-directory: android-client/android
+        run: chmod +x ./gradlew && ./gradlew assembleRelease --no-daemon
+
+      - name: Publish APK and mark it Latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.name }}
+          NOTES: ${{ inputs.notes }}
+          OPTIONAL: ${{ inputs.optional }}
+        run: |
+          APK="android-client/android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::release APK was not built"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          REPO="andinalloldtales/covo-releases"
+          BODY="$NOTES"
+          if [ -z "$BODY" ]; then
+            BODY="Covo ${VERSION}."
+          fi
+          if [ "$OPTIONAL" = "true" ]; then
+            case "$BODY" in
+              *"[optional]"*) ;;
+              *) BODY="${BODY}"$'\n\n'"[optional]" ;;
+            esac
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${APK}#app-release.apk" --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --title "Covo ${VERSION}" --notes "$BODY" --draft=false --prerelease=false --latest
+          else
+            gh release create "$TAG" "${APK}#app-release.apk" --repo "$REPO" \
+              --title "Covo ${VERSION}" \
+              --notes "$BODY" \
+              --latest
+          fi
+          LATEST=$(gh release view --repo "$REPO" --json tagName --jq .tagName)
+          if [ "$LATEST" != "$TAG" ]; then
+            echo "::error::GitHub Latest is ${LATEST}, expected ${TAG}. Old Android builds read /releases/latest."
+            exit 1
+          fi
+          echo "Published ${TAG} as Latest"
