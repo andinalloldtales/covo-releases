@@ -60,7 +60,9 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
+      # v3 still installs the old SDK "tools" package. Google stopped serving
+      # it, so sdkmanager exits 1 and the job dies before Gradle. v4 skips it.
+      - uses: android-actions/setup-android@v4
 
       - uses: gradle/actions/setup-gradle@v4
 
