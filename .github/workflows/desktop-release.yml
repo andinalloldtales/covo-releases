@@ -158,13 +158,19 @@ jobs:
       - name: Install Linux system deps
         run: |
           sudo apt-get update
+          # The runner image ships libunwind-14-dev, which blocks the
+          # libunwind-dev that GStreamer's dev package needs.
+          sudo apt-get remove -y libunwind-14-dev || true
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
-            librsvg2-dev patchelf libssl-dev xdg-utils \
+            librsvg2-dev patchelf libssl-dev xdg-utils libunwind-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-pipewire libva-dev
-          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 21
+          # Only clang 21 from apt.llvm.org, not its whole toolchain.
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update
+          sudo apt-get install -y clang-21
           clang++-21 --version
 
       - name: Install Rust
