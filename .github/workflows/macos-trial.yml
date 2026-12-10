@@ -61,11 +61,13 @@ jobs:
 
       # "-" is an ad-hoc signature: no Apple account. No updater files, so
       # this never needs the updater key.
+      # The icon list leaves out the 1024px icon.png, which the Mac icon builder
+      # refuses. Drop it once gen-icons.mjs makes an icon.icns.
       - name: Build
         working-directory: desktop
         run: >-
           npm run tauri -- build --target universal-apple-darwin --bundles app,dmg
-          --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+          --config '{"bundle":{"createUpdaterArtifacts":false,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png"],"macOS":{"signingIdentity":"-"}}}'
 
       - name: Describe the app
         run: |
