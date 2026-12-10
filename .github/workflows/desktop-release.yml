@@ -132,8 +132,92 @@ jobs:
           echo "::error::CovoSetup.exe was not built"
           exit 1
 
-  publish-release:
+  # Linux .deb + AppImage on the same draft release. Runs after Windows so
+  # tauri-action merges linux-x86_64 entries into the latest.json Windows
+  # already uploaded, instead of two jobs racing to write it.
+  # ubuntu-22.04 (older glibc) so the AppImage runs on more distros.
+  # The AppImage also carries covo-media (calls, see
+  # desktop/media-helper/src/linux) and GStreamer (microphone and camera).
+  build-linux:
     needs: build-and-publish
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      # LiveKit's libwebrtc is built with Chromium's libc++, which needs
+      # clang 21+ (webrtc-sys checks). Ubuntu ships older, so apt.llvm.org.
+      CC: clang-21
+      CXX: clang++-21
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: andinalloldtales/covo
+          token: ${{ secrets.CODE_REPO_TOKEN }}
+          ref: ${{ github.event.inputs.ref || 'main' }}
+
+      - name: Install Linux system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            librsvg2-dev patchelf libssl-dev xdg-utils \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-pipewire libva-dev
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          clang++-21 --version
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            "./desktop/src-tauri -> target"
+            "./desktop/media-helper -> target"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            desktop/package-lock.json
+
+      - name: Install client deps
+        run: npm ci
+        working-directory: client
+
+      - name: Install desktop deps
+        run: npm ci
+        working-directory: desktop
+
+      - name: Generate Tauri bundle icons
+        run: npm run icons
+        working-directory: desktop
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop
+          owner: andinalloldtales
+          repo: covo-releases
+          tagName: ${{ env.DESKTOP_TAG }}
+          releaseCommitish: main
+          releaseName: "Covo Desktop ${{ env.DESKTOP_TAG }}"
+          releaseBody: "See the covo repo's CHANGELOG or commit history for details."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          args: --bundles deb,appimage
+
+  publish-release:
+    needs: [build-and-publish, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -163,6 +247,20 @@ jobs:
               --latest=false
           fi
           gh release upload covo-setup CovoSetup.exe --repo "$REPO" --clobber
+          # Rolling Linux downloads with fixed names, for the landing page.
+          rm -rf linux && mkdir linux
+          gh release download "$TAG" --repo "$REPO" --dir linux \
+            --pattern '*.AppImage' --pattern '*.deb'
+          cp linux/*.AppImage Covo-x86_64.AppImage
+          cp linux/*.deb covo_amd64.deb
+          if ! gh release view covo-linux --repo "$REPO" >/dev/null 2>&1; then
+            gh release create covo-linux --repo "$REPO" \
+              --title "Covo for Linux" \
+              --notes "Rolling Linux AppImage and .deb. The AppImage updates itself. Versioned builds live on desktop-v* tags." \
+              --latest=false
+          fi
+          gh release upload covo-linux Covo-x86_64.AppImage covo_amd64.deb \
+            --repo "$REPO" --clobber
           # Undrafting desktop-v* makes that tag GitHub Latest. Builds 1.3.5
           # and older still read /releases/latest and would parse desktop-v*
           # as a tiny version, then never prompt. Put Latest back on the
