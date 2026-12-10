@@ -1,0 +1,126 @@
+name: macOS trial build
+
+# Copy of .github/covo-releases/macos-trial.yml in the private covo repo.
+# Builds the Mac app and checks that it opens. Publishes nothing: no release,
+# no tag, no updater feed. The .dmg and screenshots are run artifacts, which
+# anyone signed in to GitHub can download while they last.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or SHA of andinalloldtales/covo to build"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: andinalloldtales/covo
+          token: ${{ secrets.CODE_REPO_TOKEN }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./desktop/src-tauri -> target"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            desktop/package-lock.json
+
+      - name: Install client deps
+        run: npm ci
+        working-directory: client
+
+      - name: Install desktop deps
+        run: npm ci
+        working-directory: desktop
+
+      - name: Generate Tauri bundle icons
+        run: npm run icons
+        working-directory: desktop
+
+      # "-" is an ad-hoc signature: no Apple account. No updater files, so
+      # this never needs the updater key.
+      - name: Build
+        working-directory: desktop
+        run: >-
+          npm run tauri -- build --target universal-apple-darwin --bundles app,dmg
+          --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+
+      - name: Describe the app
+        run: |
+          APP=desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/Covo.app
+          lipo -archs "$APP"/Contents/MacOS/*
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --entitlements - "$APP" 2>&1
+          plutil -p "$APP/Contents/Info.plist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: covo-macos-trial-dmg
+          path: desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  open:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            name: apple-silicon
+          - runner: macos-15-intel
+            name: intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: covo-macos-trial-dmg
+
+      - name: Install from the disk image
+        run: |
+          hdiutil attach ./*.dmg -mountpoint /tmp/covo-dmg -nobrowse
+          ditto /tmp/covo-dmg/Covo.app /Applications/Covo.app
+          hdiutil detach /tmp/covo-dmg
+
+      - name: Open it and check that it stays open
+        run: |
+          open /Applications/Covo.app
+          sleep 40
+          screencapture -x screen.png || echo "::warning::no screenshot"
+          if ! pgrep -fl /Applications/Covo.app/Contents/MacOS/; then
+            echo "::error::Covo is not running 40 seconds after opening"
+            ls ~/Library/Logs/DiagnosticReports || true
+            cat ~/Library/Logs/DiagnosticReports/*ovo* 2>/dev/null | head -100 || true
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot-${{ matrix.name }}
+          path: screen.png
+          if-no-files-found: warn
+          retention-days: 7
