@@ -59,19 +59,33 @@ jobs:
         run: npm run icons
         working-directory: desktop
 
-      # "-" is an ad-hoc signature: no Apple account. No updater files, so
-      # this never needs the updater key.
-      # The icon list leaves out the 1024px icon.png, which the Mac icon builder
-      # refuses. Drop it once gen-icons.mjs makes an icon.icns.
+      # A key made here and thrown away, so a trial never touches the real
+      # updater key. The second build is the same app as version 0.0.1, pointed
+      # at a feed on its own machine, to prove that an old Covo updates itself.
       - name: Build
         working-directory: desktop
-        run: >-
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: trial
+        run: |
+          npm run tauri -- signer generate --ci -p trial -w "$RUNNER_TEMP/trial.key" >/dev/null
+          export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/trial.key")"
+          PUB=$(cat "$RUNNER_TEMP/trial.key.pub")
+          OUT=src-tauri/target/universal-apple-darwin/release/bundle
+          mkdir -p "$RUNNER_TEMP/update"
           npm run tauri -- build --target universal-apple-darwin --bundles app,dmg
-          --config '{"bundle":{"createUpdaterArtifacts":false,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png"],"macOS":{"signingIdentity":"-"}}}'
+          cp "$OUT"/macos/Covo.app.tar.gz "$OUT"/macos/Covo.app.tar.gz.sig "$RUNNER_TEMP/update/"
+          mkdir -p "$RUNNER_TEMP/new" && ditto "$OUT/macos/Covo.app" "$RUNNER_TEMP/new/Covo.app"
+          cp "$OUT"/dmg/*.dmg "$RUNNER_TEMP/new/Covo.dmg"
+          jq -n --arg pub "$PUB" '{version:"0.0.1",bundle:{createUpdaterArtifacts:false},plugins:{updater:{pubkey:$pub,dangerousInsecureTransportProtocol:true,endpoints:["http://127.0.0.1:8123/latest.json"]}}}' > "$RUNNER_TEMP/old.json"
+          npm run tauri -- build --target universal-apple-darwin --bundles app --config "$RUNNER_TEMP/old.json"
+          ditto -c -k --keepParent "$OUT/macos/Covo.app" "$RUNNER_TEMP/update/old.zip"
+          jq -n --arg v "$(jq -r .version src-tauri/tauri.conf.json)" --arg sig "$(cat "$RUNNER_TEMP/update/Covo.app.tar.gz.sig")" \
+            '{signature:$sig,url:"http://127.0.0.1:8123/Covo.app.tar.gz"} as $p | {version:$v,platforms:{"darwin-aarch64":$p,"darwin-x86_64":$p}}' \
+            > "$RUNNER_TEMP/update/latest.json"
 
       - name: Describe the app
         run: |
-          APP=desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/Covo.app
+          APP="$RUNNER_TEMP/new/Covo.app"
           lipo -archs "$APP"/Contents/MacOS/*
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -dv --entitlements - "$APP" 2>&1
@@ -80,9 +94,16 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: covo-macos-trial-dmg
-          path: desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          path: ${{ runner.temp }}/new/Covo.dmg
           if-no-files-found: error
           retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: covo-macos-trial-update
+          path: ${{ runner.temp }}/update
+          if-no-files-found: error
+          retention-days: 1
 
   open:
     needs: build
@@ -119,10 +140,50 @@ jobs:
             exit 1
           fi
 
+      - name: Close its window, then reopen from the Dock
+        run: |
+          osascript -e 'tell application "System Events" to tell process "covo-desktop" to click (first button of window 1 whose subrole is "AXCloseButton")' \
+            || { echo "::warning::could not press the close button"; exit 0; }
+          sleep 3
+          screencapture -x closed.png
+          pgrep -f /Applications/Covo.app/Contents/MacOS/ || { echo "::error::closing the window quit Covo"; exit 1; }
+          open /Applications/Covo.app
+          sleep 4
+          screencapture -x reopened.png
+          osascript -e 'tell application "System Events" to count windows of process "covo-desktop"'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: covo-macos-trial-update
+          path: update
+
+      - name: An old Covo updates itself
+        run: |
+          pkill -f /Applications/Covo.app/Contents/MacOS/ || true
+          sleep 2
+          WANT=$(jq -r .version update/latest.json)
+          rm -rf /Applications/Covo.app
+          ditto -x -k update/old.zip /Applications
+          version() { plutil -extract CFBundleShortVersionString raw /Applications/Covo.app/Contents/Info.plist; }
+          echo "before: $(version)"
+          (cd update && python3 -m http.server 8123 --bind 127.0.0.1) &
+          sleep 2
+          open /Applications/Covo.app
+          for i in $(seq 1 30); do
+            sleep 3
+            [ "$(version 2>/dev/null)" = "$WANT" ] && break
+          done
+          sleep 12
+          echo "after: $(version)"
+          screencapture -x updated.png || true
+          [ "$(version)" = "$WANT" ] || { echo "::error::it did not update"; exit 1; }
+          codesign --verify --deep --strict /Applications/Covo.app
+          pgrep -fl /Applications/Covo.app/Contents/MacOS/ || { echo "::error::it did not restart after updating"; exit 1; }
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: screenshot-${{ matrix.name }}
-          path: screen.png
+          path: "*.png"
           if-no-files-found: warn
           retention-days: 7
