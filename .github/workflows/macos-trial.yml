@@ -88,10 +88,9 @@ jobs:
       - name: Describe the app
         run: |
           APP="$RUNNER_TEMP/new/Covo.app"
-          lipo -archs "$APP"/Contents/MacOS/*
+          for f in "$APP"/Contents/MacOS/*; do echo "$f: $(lipo -archs "$f")"; done
           codesign --verify --deep --strict --verbose=2 "$APP"
           ls -l "$APP"/Contents/MacOS
-          lipo -archs "$APP"/Contents/MacOS/covo-media
           codesign -dv --entitlements - "$APP" 2>&1
           plutil -p "$APP/Contents/Info.plist"
 
