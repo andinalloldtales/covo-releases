@@ -36,7 +36,9 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./desktop/src-tauri -> target"
+          workspaces: |
+            "./desktop/src-tauri -> target"
+            "./desktop/media-helper -> target"
 
       - name: Install Node
         uses: actions/setup-node@v4
@@ -88,6 +90,8 @@ jobs:
           APP="$RUNNER_TEMP/new/Covo.app"
           lipo -archs "$APP"/Contents/MacOS/*
           codesign --verify --deep --strict --verbose=2 "$APP"
+          ls -l "$APP"/Contents/MacOS
+          lipo -archs "$APP"/Contents/MacOS/covo-media
           codesign -dv --entitlements - "$APP" 2>&1
           plutil -p "$APP/Contents/Info.plist"
 
@@ -127,6 +131,29 @@ jobs:
           hdiutil attach ./*.dmg -mountpoint /tmp/covo-dmg -nobrowse
           ditto /tmp/covo-dmg/Covo.app /Applications/Covo.app
           hdiutil detach /tmp/covo-dmg
+
+      # The screen share helper, run by hand with its stdin held open for a few
+      # seconds. It answers with a list of sources, or with needsPermission when
+      # this machine has not allowed Screen Recording. Anything else, or a crash,
+      # fails the job.
+      - name: The screen share helper starts
+        run: |
+          BIN=/Applications/Covo.app/Contents/MacOS/covo-media
+          lipo -archs "$BIN"
+          set +e
+          (sleep 8) | "$BIN" sources --exclude-pid 0 > helper.out 2> helper.err
+          CODE=$?
+          set -e
+          echo "exit code $CODE"
+          head -c 1500 helper.out || true
+          echo
+          cat helper.err || true
+          if grep -q '"type":"sources"' helper.out || grep -q '"type":"needsPermission"' helper.out; then
+            echo "the helper answered"
+          else
+            echo "::error::the helper did not answer with sources or needsPermission"
+            exit 1
+          fi
 
       - name: Open it and check that it stays open
         run: |
